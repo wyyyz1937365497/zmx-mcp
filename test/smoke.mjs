@@ -8,6 +8,7 @@ const server = spawn(process.execPath, ["./src/server.mjs"], {
 
 const rl = readline.createInterface({ input: server.stdout, crlfDelay: Infinity });
 const pending = new Map();
+const notifications = [];
 let nextId = 1;
 
 rl.on("line", (line) => {
@@ -17,6 +18,8 @@ rl.on("line", (line) => {
     pending.delete(msg.id);
     if (msg.error) reject(new Error(JSON.stringify(msg.error)));
     else resolve(msg.result);
+  } else if (msg.method) {
+    notifications.push(msg);
   }
 });
 
@@ -47,6 +50,9 @@ try {
   assert.ok(names.includes("zmx_send"));
   assert.ok(names.includes("zmx_kill"));
   assert.ok(names.includes("zmx_attach"));
+  assert.ok(names.includes("zmx_watch"));
+  assert.ok(names.includes("zmx_unwatch"));
+  assert.ok(names.includes("zmx_watch_status"));
   assert.ok(names.includes("zmx_version"));
   console.log("tools/list ok:", names.join(", "));
 
@@ -89,6 +95,43 @@ try {
   });
   assert.ok(attach.content[0].text.includes(`zmx attach ${session}`));
   console.log("zmx_attach ok");
+
+  // Test zmx_watch + notifications/message + zmx_watch_status
+  const run3 = await call("tools/call", {
+    name: "zmx_run",
+    arguments: { session, command: "sleep 1 && echo watch-done", detach: true },
+  });
+  assert.ok(!run3.isError, run3.content[0].text);
+  const watched = await call("tools/call", {
+    name: "zmx_watch",
+    arguments: { session, label: "smoke-watch", tail_lines: 10 },
+  });
+  assert.ok(!watched.isError, watched.content[0].text);
+
+  let statusText = "";
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 300));
+    const status = await call("tools/call", {
+      name: "zmx_watch_status",
+      arguments: { session },
+    });
+    statusText = status.content[0].text;
+    if (!statusText.includes("State: watching")) break;
+  }
+  assert.ok(statusText.includes("State: completed"), statusText);
+  assert.ok(statusText.includes("watch-done"), statusText);
+  assert.ok(
+    notifications.some((n) => n.method === "notifications/message" && String(n.params?.data).includes("watch-done")),
+    "expected notifications/message for watch completion"
+  );
+  console.log("zmx_watch + notification + zmx_watch_status ok");
+
+  const unwatch = await call("tools/call", {
+    name: "zmx_unwatch",
+    arguments: { session },
+  });
+  assert.ok(!unwatch.isError, unwatch.content[0].text);
+  console.log("zmx_unwatch ok");
 
   const killed = await call("tools/call", {
     name: "zmx_kill",

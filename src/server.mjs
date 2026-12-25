@@ -114,10 +114,180 @@ function resolveSessions(args) {
 }
 
 function tailLines(text, lines) {
-  if (!lines || lines <= 0) return text;
+  if (!lines || lines <= 0) return "";
   const arr = text.split(/\r?\n/);
   if (arr.length > 0 && arr[arr.length - 1] === "") arr.pop();
   return arr.slice(-lines).join("\n");
+}
+
+function formatDuration(ms) {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const restSeconds = seconds % 60;
+  if (minutes < 60) return restSeconds ? `${minutes}m ${restSeconds}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+  return restMinutes ? `${hours}h ${restMinutes}m` : `${hours}h`;
+}
+
+function parseSessionInfo(line) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("name=") && !trimmed.startsWith("→ name=")) return undefined;
+  const clean = trimmed.replace(/^→\s+/, "");
+  const info = { name: "" };
+  for (const field of clean.split("\t")) {
+    const eq = field.indexOf("=");
+    if (eq <= 0) continue;
+    const key = field.slice(0, eq);
+    const value = field.slice(eq + 1);
+    if (key === "name") info.name ||= value;
+    else if (key === "created") info.created ??= Number(value);
+    else if (key === "ended") info.ended ??= Number(value);
+    else if (key === "exit_code") info.exitCode ??= Number(value);
+    else if (key === "cmd") info.cmd ??= value;
+    else if (key === "cwd") info.cwd ??= value;
+    else if (key === "status") info.status ??= value;
+  }
+  return info.name ? info : undefined;
+}
+
+async function getSessionInfo(session) {
+  const res = await runZmx(["list"], { timeoutMs: 10000 });
+  if (res.exitCode !== 0) return undefined;
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const info = parseSessionInfo(line);
+    if (info?.name === session) return info;
+  }
+  return undefined;
+}
+
+// ── Background watchers (zmx_watch / zmx_unwatch / zmx_watch_status) ───────
+const watches = new Map();
+
+function notifyClientLog(level, data) {
+  send({
+    jsonrpc: "2.0",
+    method: "notifications/message",
+    params: {
+      level,
+      logger: SERVER_NAME,
+      data,
+    },
+  });
+}
+
+function formatWatchSummary(w) {
+  const lines = [];
+  lines.push(`Session: ${w.session}`);
+  if (w.label) lines.push(`Label: ${w.label}`);
+  lines.push(`State: ${w.state}`);
+  if (w.exitCode !== undefined && w.exitCode !== null) {
+    lines.push(`Exit code: ${w.exitCode}`);
+  }
+  if (w.command) lines.push(`Command: ${w.command}`);
+  if (w.cwd) lines.push(`Working directory: ${w.cwd}`);
+  if (w.finishedAt) {
+    lines.push(`Duration: ${formatDuration(w.finishedAt - w.startedAt)}`);
+  } else {
+    lines.push(`Elapsed: ${formatDuration(Date.now() - w.startedAt)}`);
+  }
+  if (w.detail) lines.push(`Detail: ${w.detail}`);
+  if (w.outputTail) {
+    lines.push("", `Output tail (last ${w.tailLines} lines):`, w.outputTail);
+  }
+  return lines.join("\n");
+}
+
+function startWatch({ session, label, command, tailLines: tailLimit = 20 }) {
+  const child = spawn(ZMX_BIN, ["wait", session], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: process.env,
+  });
+
+  const watch = {
+    session,
+    label,
+    command,
+    cwd: undefined,
+    tailLines: tailLimit,
+    startedAt: Date.now(),
+    finishedAt: undefined,
+    state: "watching",
+    exitCode: undefined,
+    detail: undefined,
+    outputTail: undefined,
+    cancelled: false,
+    child,
+  };
+  watches.set(session, watch);
+
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+
+  const finish = async (code, errMsg) => {
+    if (watch.finishedAt) return;
+    watch.finishedAt = Date.now();
+    watch.child = null;
+
+    if (watch.cancelled) {
+      watch.state = "cancelled";
+      return;
+    }
+
+    const combinedErr = [stderr.trim(), errMsg].filter(Boolean).join("\n");
+    const disappeared = /disappeared before completing/.test(combinedErr);
+    const missing = code === 2 || /no matching sessions found/.test(combinedErr);
+    const parsed = /exit_code=(\d+)/.exec(stdout);
+    const exitCode = parsed ? Number(parsed[1]) : code;
+
+    const info = await getSessionInfo(session);
+    watch.command = watch.command ?? info?.cmd;
+    watch.cwd = info?.cwd?.replace(/^file:\/\/[^/]*/, "");
+
+    if (missing) {
+      watch.state = "missing";
+      watch.detail = "session disappeared before it could be watched";
+    } else if (disappeared) {
+      watch.state = "disappeared";
+      watch.detail = "session process exited (no tracked exit code)";
+    } else if (errMsg) {
+      watch.state = "error";
+      watch.detail = errMsg;
+    } else {
+      watch.exitCode = exitCode;
+      watch.state = exitCode === 0 ? "completed" : "failed";
+    }
+
+    if (!missing && watch.tailLines > 0) {
+      const hist = await runZmx(["history", session], { timeoutMs: 15000 });
+      if (hist.exitCode === 0 && hist.stdout) {
+        let tail = tailLines(hist.stdout, watch.tailLines).trimEnd();
+        if (tail.length > 4000) tail = `…\n${tail.slice(-4000)}`;
+        if (tail) watch.outputTail = tail;
+      }
+    }
+
+    const summary = `[zmx] Watched task finished.\n\n${formatWatchSummary(watch)}`;
+    notifyClientLog(watch.state === "failed" || watch.state === "error" ? "error" : "info", summary);
+  };
+
+  child.on("error", (err) => {
+    void finish(-1, err.message);
+  });
+  child.on("close", (code) => {
+    void finish(code ?? -1);
+  });
+
+  return watch;
 }
 
 const TOOLS = [
@@ -291,6 +461,69 @@ const TOOLS = [
     },
   },
   {
+    name: "zmx_watch",
+    description:
+      "Start a background watcher (`zmx wait <session>`) for a running zmx session and return immediately. When the task finishes, captures exit code, duration, and output tail, emits an MCP `notifications/message` event, and stores the result for `zmx_watch_status`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session: {
+          type: "string",
+          description: "Target zmx session name to watch.",
+        },
+        label: {
+          type: "string",
+          description: "Optional human-readable label (e.g. 'nightly build').",
+        },
+        tail_lines: {
+          type: "integer",
+          minimum: 0,
+          maximum: 200,
+          description: "Output tail lines captured on completion (default: 20).",
+        },
+      },
+      required: ["session"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "zmx_unwatch",
+    description: "Stop watching one zmx session, or all watched sessions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session: {
+          type: "string",
+          description: "Session name to stop watching.",
+        },
+        all: {
+          type: "boolean",
+          description: "Stop and clear all watches.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "zmx_watch_status",
+    description:
+      "Check status and captured completion results for active/finished `zmx_watch` watchers.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session: {
+          type: "string",
+          description: "Optional session name to inspect. Omit to list all watchers.",
+        },
+        clear_finished: {
+          type: "boolean",
+          description: "Remove finished watchers from memory after reporting them.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "zmx_version",
     description: "Show installed zmx version, ghostty_vt version, socket_dir, and log_dir.",
     inputSchema: {
@@ -399,6 +632,69 @@ async function handleToolCall(name, args = {}) {
       );
     }
 
+    case "zmx_watch": {
+      const session = requireSessionName(args.session);
+      const existing = watches.get(session);
+      if (existing && existing.state === "watching") {
+        return asTextResult(
+          `Already watching session '${session}'. Use zmx_watch_status or zmx_unwatch first.`,
+          true
+        );
+      }
+      const tailLimit = typeof args.tail_lines === "number" ? args.tail_lines : 20;
+      const watch = startWatch({
+        session,
+        label: typeof args.label === "string" ? args.label : undefined,
+        tailLines: tailLimit,
+      });
+      return asTextResult(
+        [
+          `Started watching zmx session '${session}'${watch.label ? ` [${watch.label}]` : ""}.`,
+          `Check progress/result with zmx_watch_status(session="${session}"), or stop with zmx_unwatch(session="${session}").`,
+          `An MCP notifications/message event will also be emitted when the task exits.`,
+        ].join("\n")
+      );
+    }
+
+    case "zmx_unwatch": {
+      if (args.all) {
+        const count = watches.size;
+        for (const w of watches.values()) {
+          w.cancelled = true;
+          w.child?.kill("SIGTERM");
+        }
+        watches.clear();
+        return asTextResult(`Stopped and cleared ${count} watcher(s).`);
+      }
+      const session = requireSessionName(args.session);
+      const w = watches.get(session);
+      if (!w) {
+        return asTextResult(`No watcher found for session '${session}'.`);
+      }
+      w.cancelled = true;
+      w.child?.kill("SIGTERM");
+      watches.delete(session);
+      return asTextResult(`Stopped watching session '${session}'.`);
+    }
+
+    case "zmx_watch_status": {
+      if (typeof args.session === "string" && args.session.trim().length > 0) {
+        const session = args.session.trim();
+        const w = watches.get(session);
+        if (!w) return asTextResult(`No watcher found for session '${session}'.`);
+        const text = formatWatchSummary(w);
+        if (args.clear_finished && w.state !== "watching") watches.delete(session);
+        return asTextResult(text);
+      }
+      if (watches.size === 0) return asTextResult("No active or recorded watchers.");
+      const blocks = [];
+      for (const [key, w] of watches.entries()) {
+        blocks.push(formatWatchSummary(w));
+        if (args.clear_finished && w.state !== "watching") watches.delete(key);
+      }
+      return asTextResult(blocks.join("\n\n---\n\n"));
+    }
+
     case "zmx_version": {
       const res = await runZmx(["version"], { timeoutMs: 10000 });
       return formatZmxResult(res);
@@ -445,6 +741,7 @@ async function handleMessage(msg) {
             protocolVersion,
             capabilities: {
               tools: {},
+              logging: {},
             },
             serverInfo: {
               name: SERVER_NAME,

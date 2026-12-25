@@ -1,0 +1,25 @@
+{
+  "name": "zmx-mcp",
+  "version": "0.1.0",
+  "description": "Zero-dependency MCP server for managing persistent zmx terminal sessions",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "zmx-mcp": "./src/server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node ./src/server.mjs",
+    "test": "node ./test/smoke.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "zmx",
+    "terminal",
+    "pty",
+    "ai-agent",
+    "model-context-protocol"
+  ]
+}
